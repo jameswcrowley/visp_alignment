@@ -1587,14 +1587,14 @@ if __name__ == "__main__":
     run = True
     use_synthetic_hmi_viz = True
  
-    # path_to_dkist_data = "/Users/jamescrowley/Documents/summer_2026/research/pid_3_35/XVNDZY"
-    # path_to_sunpy = "~/sunpy/data/"
+    path_to_dkist_data = "/Users/jamescrowley/Documents/summer_2026/research/pid_3_35/XVNDZY"
+    path_to_sunpy = "~/sunpy/data/"
 
     # path_to_dkist_data = "C:\\Projects\\Dkist_data\\KRBVTD"
     # path_to_sunpy = "C:\\Projects\\HMI_data"
 
-    path_to_dkist_data = "C:\\Vighnesh Personal\\DKIST Alignment Data\\pid_3_35\\XVNDZY"
-    path_to_sunpy = "C:\\Vighnesh Personal\\DKIST Alignment Data\\HMI Data"
+    # path_to_dkist_data = "C:\\Vighnesh Personal\\DKIST Alignment Data\\pid_3_35\\XVNDZY"
+    # path_to_sunpy = "C:\\Vighnesh Personal\\DKIST Alignment Data\\HMI Data"
     
     output_folder = "saved_plots"
     filename = "my_plot.png"
