@@ -1626,8 +1626,8 @@ if __name__ == "__main__":
     slit_fitted_losses = None
 
     if run:
-        initial_guess = [-1.54496818e+00, 1.24362323e+01, -4.59627643e-03, -6.24326444e-03, 2.50216084e-02, -3.68731789e-03]
-        # initial_guess = [0,0,0,0,0,0]
+        # initial_guess = [-1.54496818e+00, 1.24362323e+01, -4.59627643e-03, -6.24326444e-03, 2.50216084e-02, -3.68731789e-03]
+        initial_guess = [0,0,0,0,0,0]
         bounds = [(-20, 20), (-20, 20), (-1, 1), (-1, 1), (-1, 1), (-1, 1)]
         save_slit_fit_parameters_path = os.path.join(output_folder, "slit_fit_parameters.npy")
 
