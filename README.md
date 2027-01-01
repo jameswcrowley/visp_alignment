@@ -11,7 +11,7 @@ DKIST's ViSP instrument offers some of the highest spatial resolution spectropol
 5. Reconstruct the DKIST coordinates with the calculated shifts. 
 
 ## Running Requirements
-Here is the list of all the tools/python libraries required to run `visp_alignment.py`
+The following python libraries are required to run `visp_alignment.py`
 
 ```
 from pathlib import Path
@@ -25,15 +25,17 @@ from sunpy import map as map
 import dkist
 import os
 from scipy import interpolate as interp
+from scipy import fft, ndimage
 import scipy.optimize as opt
 import bisect
+from collections import OrderedDict
 from itertools import chain
 ```
 
 ## Sample Code Output
-The code outputs 2 images. Here what they should look like: 
+If specified, the code will output verification plots, showing the alignment of DKIST data with HMI data and the changes in the alignment parameters and loss function across the image.
 ![Aligned vs Misaligned DKIST Data](saved_plots/my_plot_maps.png)
 These graphs plots the DKIST data on top of HMI. The two graphs on the top show the misaligned data, whereas the bottom two graphs show the aligned data. 
 ![Aligned vs Misaligned DKIST Data](saved_plots/my_plot_diagnostics.png)
-The graph on the top here shows how the parameters used to buid the DKIST coordinates changed as move down slit by slit. The graph on the bottom shows how the loss function changes as we move doing slit by slit. 
+The graph on the top here shows how the parameters used to build the DKIST coordinates changed as we move down slit by slit. The graph on the bottom shows how the loss function changes as we move down slit by slit. 
 

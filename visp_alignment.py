@@ -10,8 +10,10 @@ from sunpy import map as map
 import dkist
 import os
 from scipy import interpolate as interp
+from scipy import fft, ndimage
 import scipy.optimize as opt
 import bisect
+from collections import OrderedDict
 from itertools import chain
 import dask.array as da
 
@@ -179,8 +181,6 @@ class DataLoader:
         """
         arr = np.asarray(arr, dtype=float)
 
-        arr = np.asarray(arr, dtype=float)
-
         # Use robust percentile limits so isolated bad pixels do not dominate scaling.
         finite_mask = np.isfinite(arr)
         if not np.any(finite_mask):
@@ -248,9 +248,15 @@ class DataLoader:
         """
         hmi_times = []
 
+        # Only the timestamp is needed, so skip decompressing the 4k x 4k images.
+        placeholder = np.zeros((1, 1))
         for file in hmi_files:
-            hmi = map.Map(file)
-            
+            with fits.open(file) as hdus:
+                # Repair malformed cards (present in some HMI headers), as map.Map does
+                hdus.verify("silentfix")
+                header = next(hdu.header for hdu in hdus if hdu.header.get("NAXIS") == 2)
+                hmi = map.Map(placeholder, header)
+
             image_time = Time(hmi.date)
 
             hmi_times.append(image_time)
@@ -358,7 +364,7 @@ class DataLoader:
         fits_files = [x for x in sorted(os.listdir(self.cfg.path_to_dkist_data)) if '.fits' in x and '_I_' in x]
         self.cfg.log(f"Found {len(fits_files)} DKIST FITS files")
         
-        header = fits.open(os.path.join(self.cfg.path_to_dkist_data, fits_files[0]))[1].header
+        header = self._read_header(fits_files[0])
         fixed_keywords = {
             "CDELT1": header["CDELT1"],
             "CDELT3": header["CDELT3"],
@@ -402,7 +408,7 @@ class DataLoader:
         }
 
         for i in range(len(selected_fits_files)):
-            header = fits.open(os.path.join(self.cfg.path_to_dkist_data, selected_fits_files[i]))[1].header
+            header = self._read_header(selected_fits_files[i])
             changing_keywords["CRVAL1"].append(header["CRVAL1"])
             changing_keywords["CRVAL3"].append(header["CRVAL3"])
             changing_keywords["CRPIX1"].append(header["CRPIX1"])
@@ -414,7 +420,15 @@ class DataLoader:
         self.selected_raster_repeats = selected_repeat_indices
 
         return fixed_keywords, changing_keywords, selected_fits_files
-        
+
+    def _read_header(self, filename):
+        """
+        Reads the data-extension header of a DKIST FITS file. Image decompression support is
+        disabled because translating compressed headers is slow and the WCS keywords are unaffected.
+        """
+        path = os.path.join(self.cfg.path_to_dkist_data, filename)
+        with fits.open(path, disable_image_compression=True) as hdus:
+            return hdus[1].header
 
     def load(self):
         """
@@ -449,6 +463,44 @@ class Alignment:
     def __init__(self, cfg: Config, data_loader: DataLoader):
         self.cfg = cfg
         self.data_loader = data_loader
+        self._hmi_cache = OrderedDict()
+
+    def _load_hmi_axes(self, hmi_files, i):
+        """
+        Faster version of get_hmi for internal use. The x and y coordinates are only computed along
+        the first row and column (all that identify_relevant_hmi_data reads), with shapes (1, nx)
+        and (ny, 1). The two most recently used frames are cached.
+        """
+        path = str(hmi_files[i])
+        if path in self._hmi_cache:
+            self._hmi_cache.move_to_end(path)
+            return self._hmi_cache[path]
+
+        hmi = map.Map(hmi_files[i])
+        ny, nx = hmi.data.shape
+        hmix = hmi.pixel_to_world(np.arange(nx) * u.pix, np.zeros(nx) * u.pix).Tx[None, :]
+        hmiy = hmi.pixel_to_world(np.zeros(ny) * u.pix, np.arange(ny) * u.pix).Ty[:, None]
+
+        frame = (hmix, hmiy, self.data_loader.normalize(hmi.data))
+        self._hmi_cache[path] = frame
+        if len(self._hmi_cache) > 2:
+            self._hmi_cache.popitem(last=False)
+        return frame
+
+    def _nearest_hmi_indices(self, dates):
+        """
+        Vectorized find_nearest_hmi for a list of DKIST 'DATE-AVG' values.
+        """
+        hmi_times = Time(self.data_loader.hmi_times)
+        reference = hmi_times[0]
+        hmi_seconds = (hmi_times - reference).to_value(u.s)
+        targets = (Time(list(dates)) - reference).to_value(u.s)
+
+        idx = np.searchsorted(hmi_seconds, targets, side="left")
+        before = np.clip(idx - 1, 0, len(hmi_seconds) - 1)
+        after = np.clip(idx, 0, len(hmi_seconds) - 1)
+        use_before = targets - hmi_seconds[before] <= hmi_seconds[after] - targets
+        return np.where(use_before, before, after).tolist()
 
     def find_nearest_hmi(self, target, hmi_times):
         """
@@ -653,22 +705,17 @@ class Alignment:
         """
 
 
-        points = coords.reshape(-1, 2)
-        values = intensities.reshape(-1)
-
-        # Keep only finite samples for triangulation/interpolation
-        valid = np.isfinite(points).all(axis=1) & np.isfinite(values)
-        points_valid = points[valid]
-        values_valid = values[valid]
-
         hmi_x_1d = relevant_hmix[:min(len(relevant_hmix), len(relevant_hmiy))]
         hmi_y_1d = relevant_hmiy[:min(len(relevant_hmix), len(relevant_hmiy))]
 
         hmi_x_2d, hmi_y_2d = np.meshgrid(hmi_x_1d, hmi_y_1d)
 
+        # Keep only finite samples that can influence the result of the triangulation
+        used = self._select_interpolation_samples(coords, intensities, hmi_x_1d, hmi_y_1d)
+
         interpolated_dkist = interp.griddata(
-            points=points_valid,
-            values=values_valid,
+            points=coords[used],
+            values=intensities[used],
             xi=(hmi_x_2d, hmi_y_2d),
             method="linear",
             fill_value=np.nan,
@@ -691,66 +738,8 @@ class Alignment:
         x_pix_shifts = np.rint(np.asarray(crval3_shifts) / dx_arcsec).astype(int)  # columns
         y_pix_shifts = np.rint(np.asarray(crval1_shifts) / dy_arcsec).astype(int)  # rows
 
-        ny, nx = dkist_on_grid.shape
-        n_y = y_pix_shifts.size
-        n_x = x_pix_shifts.size
-
         # Output correlation grid: rows correspond to crval1_shifts, cols to crval3_shifts
-        correlations = np.full((n_y, n_x), np.nan, dtype=np.float64)
-
-        # Precompute base row/col index grids once.
-        row_base = np.arange(ny)[None, None, :, None]   # (1,1,ny,1)
-        col_base = np.arange(nx)[None, None, None, :]   # (1,1,1,nx)
-
-        # HMI broadcast view and finite mask.
-        hmi4 = hmi_on_grid[None, None, :, :]            # (1,1,ny,nx)
-        hmi_finite = np.isfinite(hmi4)
-
-        # Chunk over y-shifts to keep memory reasonable.
-        # Set chunk = n_y for fully vectorized single-pass if memory allows.
-        chunk = min(16, n_y)
-
-        for i0 in range(0, n_y, chunk):
-            i1 = min(i0 + chunk, n_y)
-
-            sy = y_pix_shifts[i0:i1][:, None, None, None]  # (cy,1,1,1)
-            sx = x_pix_shifts[None, :, None, None]         # (1,nxshift,1,1)
-
-            # Shift by index remapping (no interpolation):
-            # shifted[r,c] = original[r - sy, c - sx]
-            src_r = row_base - sy
-            src_c = col_base - sx
-
-            valid = (src_r >= 0) & (src_r < ny) & (src_c >= 0) & (src_c < nx)
-
-            src_r_clip = np.clip(src_r, 0, ny - 1)
-            src_c_clip = np.clip(src_c, 0, nx - 1)
-
-            dk_shifted = dkist_on_grid[src_r_clip, src_c_clip]    # (cy,nxshift,ny,nx)
-            valid &= np.isfinite(dk_shifted) & hmi_finite
-
-            # Vectorized Pearson correlation with NaN-aware masking.
-            x = np.where(valid, dk_shifted, 0.0)
-            y = np.where(valid, hmi4, 0.0)
-
-            n = valid.sum(axis=(-2, -1)).astype(np.float64)
-            sum_x = x.sum(axis=(-2, -1))
-            sum_y = y.sum(axis=(-2, -1))
-            sum_xx = (x * x).sum(axis=(-2, -1))
-            sum_yy = (y * y).sum(axis=(-2, -1))
-            sum_xy = (x * y).sum(axis=(-2, -1))
-
-            # Pearson numerator/denominator in sum form.
-            cov_num = sum_xy - (sum_x * sum_y) / n
-            var_x = sum_xx - (sum_x * sum_x) / n
-            var_y = sum_yy - (sum_y * sum_y) / n
-            denom = np.sqrt(var_x * var_y)
-
-            corr = np.full_like(cov_num, np.nan, dtype=np.float64)
-            good = (n > 2) & (denom > 0)
-            corr[good] = cov_num[good] / denom[good]
-
-            correlations[i0:i1, :] = corr
+        correlations = self._shifted_correlations(hmi_on_grid, dkist_on_grid, y_pix_shifts, x_pix_shifts)
 
         # Optional: locate best shift in your requested grids
         best_idx = np.unravel_index(np.nanargmax(correlations), correlations.shape)
@@ -758,6 +747,78 @@ class Alignment:
         best_crval3 = crval3_shifts[best_idx[1]]
 
         return correlations[best_idx], best_crval1, best_crval3
+
+    def _select_interpolation_samples(self, coords, intensities, grid_x, grid_y):
+        """
+        Returns a mask of the DKIST samples needed to linearly interpolate onto the (much coarser)
+        HMI grid. A grid node only depends on the Delaunay triangle around it, so samples far from
+        every node can be dropped before triangulating. Samples on the edge of the data or of a gap
+        are always kept, so the convex hull and any triangles spanning gaps are preserved.
+        """
+        valid = np.isfinite(coords).all(axis=-1) & np.isfinite(intensities)
+
+        # Typical separation of neighboring samples along the slit and between slits
+        spacings = []
+        for axis in (0, 1):
+            if coords.shape[axis] > 1:
+                step = np.linalg.norm(np.diff(coords, axis=axis), axis=-1)
+                spacings.append(np.nanpercentile(step, 99))
+        radius = 2 * max(spacings, default=np.inf)
+
+        grid_step = min(np.median(np.abs(np.diff(grid_x))), np.median(np.abs(np.diff(grid_y))))
+        if not radius < 0.5 * grid_step:
+            return valid
+
+        offsets_squared = 0
+        for axis, grid in enumerate((grid_x, grid_y)):
+            nodes = np.sort(grid)
+            values = coords[..., axis]
+            idx = np.clip(np.searchsorted(nodes, values), 1, len(nodes) - 1)
+            offset = np.minimum(np.abs(values - nodes[idx - 1]), np.abs(values - nodes[idx]))
+            offsets_squared = offsets_squared + offset ** 2
+
+        edges = valid & ~ndimage.binary_erosion(valid)
+        return valid & ((offsets_squared <= radius ** 2) | edges)
+
+    def _shifted_correlations(self, hmi, dkist, y_shifts, x_shifts):
+        """
+        Pearson correlation between hmi[r, c] and dkist[r - sy, c - sx] over the finite, overlapping
+        pixels, for every (sy, sx) pair of integer shifts. All of the required sums are
+        cross-correlations, so they are evaluated for every shift at once with FFTs.
+        """
+        shape = [
+            fft.next_fast_len(size + int(np.max(np.abs(shifts))), real=True)
+            for size, shifts in zip(hmi.shape, (y_shifts, x_shifts))
+        ]
+        lags = np.ix_(y_shifts % shape[0], x_shifts % shape[1])
+
+        def transform(image):
+            mask = np.isfinite(image)
+            # Removing the mean does not change the correlation but reduces round-off error
+            filled = np.where(mask, image - np.mean(image[mask]), 0.0)
+            return [fft.rfft2(term, shape) for term in (mask.astype(float), filled, filled ** 2)]
+
+        def cross(a, b):
+            return fft.irfft2(a * np.conj(b), shape)[lags]
+
+        h_mask, h, h_squared = transform(hmi)
+        d_mask, d, d_squared = transform(dkist)
+
+        n = np.rint(cross(h_mask, d_mask))
+        sum_x = cross(h_mask, d)
+        sum_y = cross(h, d_mask)
+        sum_xx = cross(h_mask, d_squared)
+        sum_yy = cross(h_squared, d_mask)
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cov_num = cross(h, d) - sum_x * sum_y / n
+            var_x = sum_xx - sum_x ** 2 / n
+            var_y = sum_yy - sum_y ** 2 / n
+            corr = cov_num / np.sqrt(var_x * var_y)
+
+        # Variances at the round-off level belong to constant overlaps, which have no correlation
+        good = (n > 2) & (var_x > 1e-9) & (var_y > 1e-9)
+        return np.where(good, corr, np.nan)
             
     def loss_function(
         self,
@@ -798,14 +859,14 @@ class Alignment:
         if xv.size < 50:
             return 1.0
 
-        x_low, x_high = np.nanpercentile(xv, [1.0, 99.0])
-        y_low, y_high = np.nanpercentile(yv, [1.0, 99.0])
+        x_low, x_high = np.percentile(xv, [1.0, 99.0])
+        y_low, y_high = np.percentile(yv, [1.0, 99.0])
 
         xv = np.clip(xv, x_low, x_high)
         yv = np.clip(yv, y_low, y_high)
 
-        xv = xv - np.nanmedian(xv)
-        yv = yv - np.nanmedian(yv)
+        xv = xv - np.median(xv)
+        yv = yv - np.median(yv)
 
         denom = np.sqrt(np.sum(xv * xv) * np.sum(yv * yv))
 
@@ -852,7 +913,7 @@ class Alignment:
         # self.data_loader.hmi_times is already populated by DataLoader's constructor.
         middle_image_time = self.data_loader.hmi_times[len(self.data_loader.hmi_times)//2]
         middle_hmi_idx = self.find_nearest_hmi(middle_image_time, self.data_loader.hmi_times)
-        hmix, hmiy, hmi_data = self.get_hmi(self.data_loader.hmi_files, middle_hmi_idx)
+        hmix, hmiy, hmi_data = self._load_hmi_axes(self.data_loader.hmi_files, middle_hmi_idx)
 
         if not self.cfg.grid_search:
             best_parameters, result, loss_value = self.align(initial_guess, bounds, self.data_loader.changing_keywords, self.data_loader.intensities, hmix, hmiy, hmi_data)
@@ -944,10 +1005,20 @@ class Alignment:
 
             interpolator = self.construct_interpolator(relevant_hmix, relevant_hmiy, relevant_hmi_data)
 
+        # Powell repeats evaluations (notably along parameters whose bounds have zero width)
+        losses = {}
+
+        def cached_loss(parameters):
+            key = parameters.tobytes()
+            if key not in losses:
+                losses[key] = self.loss_function(
+                    parameters, changing_keywords, intensities, interpolator, reference_parameters
+                )
+            return losses[key]
+
         result = opt.minimize(
-            self.loss_function,
+            cached_loss,
             initial_guess,
-            args=(changing_keywords, intensities, interpolator, reference_parameters),
             bounds=bounds,
             method='Powell',
             options={'maxiter': 200, 'disp': self.cfg.verbose},
@@ -1007,8 +1078,9 @@ class Alignment:
             hmi_data = None
             current_interpolator = None
 
-            slit_times = [Time(t) for t in self.data_loader.changing_keywords["DATE-AVG"][repeat_start:repeat_end]]
-            hmi_indices = [self.find_nearest_hmi(t, self.data_loader.hmi_times) for t in slit_times]
+            hmi_indices = self._nearest_hmi_indices(
+                self.data_loader.changing_keywords["DATE-AVG"][repeat_start:repeat_end]
+            )
 
             self.cfg.log(f"Using {len(np.unique(hmi_indices))} unique HMI frames for repeat {repeat_number + 1}")
 
@@ -1036,7 +1108,7 @@ class Alignment:
 
                     self.cfg.log(f"Switching to HMI image index {current_hmi_image_index}")
 
-                    hmix, hmiy, hmi_data = self.get_hmi(self.data_loader.hmi_files, current_hmi_image_index)
+                    hmix, hmiy, hmi_data = self._load_hmi_axes(self.data_loader.hmi_files, current_hmi_image_index)
 
                     block_end = local_i + 1
                     while block_end < repeat_nx and hmi_indices[block_end] == current_hmi_image_index:
@@ -1117,7 +1189,7 @@ class Alignment:
         --------
         numpy.ndarray: 2d HMI array interpolated to DKIST coordinates' scale
         """
-        hmix, hmiy, hmi_data = self.get_hmi(self.data_loader.hmi_files, hmi_index)
+        hmix, hmiy, hmi_data = self._load_hmi_axes(self.data_loader.hmi_files, hmi_index)
 
         block_coords = coords[start:end]
 
@@ -1155,19 +1227,15 @@ class Alignment:
 
         compute_indices = hmi_indices is None
         if compute_indices:
-            hmi_indices = []
+            hmi_indices = self._nearest_hmi_indices(
+                self.data_loader.changing_keywords["DATE-AVG"][:nx]
+            )
 
         current_hmi_image_index = None
-        best_hmi_index = None
         start = 0
 
         for i in range(nx):
-            if compute_indices:
-                slit_time = Time(self.data_loader.changing_keywords["DATE-AVG"][i])
-                best_hmi_index = self.find_nearest_hmi(slit_time, self.data_loader.hmi_times)
-                hmi_indices.append(best_hmi_index)
-            else:
-                best_hmi_index = hmi_indices[i]
+            best_hmi_index = hmi_indices[i]
 
             if best_hmi_index != current_hmi_image_index and i != start:
                 synthetic_hmi[start:i] = self._process_synthetic_hmi_block(
@@ -1200,7 +1268,7 @@ class Alignment:
         best_parameters (tuple): The optimized parameters for the current block.
         coords (numpy.ndarray): The final DKIST coordinates for the current block after alignment.
         """
-        hmix, hmiy, hmi_data = self.get_hmi(self.data_loader.hmi_files, hmi_index)
+        hmix, hmiy, hmi_data = self._load_hmi_axes(self.data_loader.hmi_files, hmi_index)
 
         block_keywords = {
             key: values[start:end] for key, values in self.data_loader.changing_keywords.items()
@@ -1252,13 +1320,10 @@ class Alignment:
         current_hmi_image_index = None
         last_best = initial_guess
         start = 0
-        best_hmi_index = None
+        hmi_indices = self._nearest_hmi_indices(self.data_loader.changing_keywords["DATE-AVG"][:nx])
 
         for i in range(nx):
-            slit_time = Time(self.data_loader.changing_keywords["DATE-AVG"][i])
-            best_hmi_index = self.find_nearest_hmi(
-                slit_time, self.data_loader.hmi_times
-            )
+            best_hmi_index = hmi_indices[i]
 
             if best_hmi_index != current_hmi_image_index and i != start:
                 best_parameters, coords = self._process_block(
@@ -1338,7 +1403,7 @@ class Plot:
 
         middle_image_time = self.loader.hmi_times[len(self.loader.hmi_times)//2]
         best_id = self.alignment.find_nearest_hmi(middle_image_time, self.loader.hmi_times)
-        hmix, hmiy, hmi_data = self.alignment.get_hmi(self.loader.hmi_files, best_id)
+        hmix, hmiy, hmi_data = self.alignment._load_hmi_axes(self.loader.hmi_files, best_id)
         relevant_hmix, relevant_hmiy, relevant_hmi_data = self.alignment.identify_relevant_hmi_data(coords_new, hmix, hmiy, hmi_data)
 
         synthetic_original, synthetic_final = None, None
